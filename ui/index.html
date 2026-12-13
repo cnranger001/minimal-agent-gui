@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Minimal Agent GUI</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="../dist/ui.js" defer></script>
+</head>
+<body>
+  <aside id="sidebar">
+    <div class="brand"><img src="icon.png" alt="">Minimal Agent GUI</div>
+    <nav aria-label="Workspace">
+      <button id="new" class="row primary" title="New chat (Ctrl+N)"><i data-icon="plus"></i>New chat<kbd>Ctrl N</kbd></button>
+      <button id="search" class="row"><i data-icon="search"></i>Search chats<kbd>Ctrl K</kbd></button>
+      <button id="memory" class="row"><i data-icon="brain"></i>Memory</button>
+      <button id="instructions" class="row"><i data-icon="file-text"></i>Instructions</button>
+    </nav>
+    <div class="recent-label">Recent chats</div>
+    <div id="recent"></div>
+    <button id="settings" class="row workspace" title="Workspace settings">
+      <span class="folder"><i data-icon="folder"></i></span>
+      <span class="details"><strong id="project">minimal-agent</strong><small id="status">Connecting…</small></span>
+      <i data-icon="settings"></i>
+    </button>
+  </aside>
+  <main>
+    <header>
+      <button id="toggle" class="icon" aria-label="Toggle sidebar" title="Toggle sidebar (Ctrl+B)"><i data-icon="panel-left"></i></button>
+      <span class="separator"></span><span id="title">New chat</span>
+      <button class="icon" id="shortcuts" title="Keyboard shortcuts" aria-label="Keyboard shortcuts"><i data-icon="keyboard"></i></button>
+    </header>
+    <section id="chat" class="empty">
+      <div id="transcript" role="log" aria-label="Conversation"></div>
+      <div class="stage">
+        <div id="welcome">
+          <img class="hero" src="lujiazui-sunrise.png" width="2172" height="724" alt="A lemon-yellow robot by the Huangpu River at sunrise, painted against the Lujiazui skyline.">
+          <h1>What can I help with?</h1>
+        </div>
+        <div id="composer">
+          <textarea id="prompt" placeholder="Ask Minimal Agent anything…" aria-label="Message Minimal Agent" rows="2" autofocus></textarea>
+          <div class="actions">
+            <button id="tools" title="See the tools available to the agent"><i data-icon="blocks"></i>Tools</button>
+            <div class="spacer"></div>
+            <button id="model" title="Model and workspace settings"><i data-icon="layers"></i><span id="model-name">DeepSeek Flash</span><i data-icon="chevron-down"></i></button>
+            <button id="send" disabled aria-label="Send message" title="Send message"><i data-icon="arrow-up"></i></button>
+          </div>
+        </div>
+        <div id="ideas">
+          <button data-prompt="Show me a short Python example of a tool-calling agent loop and explain each step."><i data-icon="code-xml"></i>Write code</button>
+          <button data-prompt="Search the web for a beginner’s guide to AI agents. Summarize it and link the sources."><i data-icon="globe"></i>Search the web</button>
+          <button data-prompt="Make a one-week study plan for learning how to design an AI agent in Python."><i data-icon="list-checks"></i>Make a plan</button>
+          <button data-prompt="Explain the difference between chat history and persistent memory using a simple example."><i data-icon="lightbulb"></i>Explain a concept</button>
+        </div>
+      </div>
+      <footer><span id="hint">Enter to send <b>·</b> Shift + Enter for a new line</span><button id="retry" hidden>Reconnect to agent</button></footer>
+    </section>
+  </main>
+  <dialog id="panel" aria-labelledby="panel-title">
+    <div class="dialog-header"><h2 id="panel-title"></h2><button class="icon" id="close" aria-label="Close"><i data-icon="x"></i></button></div>
+    <div id="body"></div>
+  </dialog>
+</body>
+</html>

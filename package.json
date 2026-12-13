@@ -1,0 +1,26 @@
+{
+  "name": "minimal-agent-gui",
+  "productName": "Minimal Agent GUI",
+  "private": true,
+  "version": "0.1.0",
+  "description": "An Electron and TypeScript client for the Agent Client Protocol",
+  "main": "dist/app.js",
+  "scripts": {
+    "build": "tsc && esbuild src/renderer.ts --bundle --platform=browser --outfile=dist/ui.js",
+    "start": "npm run build && electron .",
+    "test": "npm run build && node test/client.cjs && node test/run.cjs",
+    "test:client": "npm run build && node test/client.cjs"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "^2.15.0",
+    "dompurify": "^3.3.0",
+    "lucide": "^0.577.0",
+    "marked": "^17.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "electron": "45.7.0",
+    "esbuild": "^0.27.0",
+    "typescript": "^5.9.3"
+  }
+}
