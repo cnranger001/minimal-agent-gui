@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Minimal Agent GUI</title>
   <link rel="stylesheet" href="style.css">
@@ -15,6 +15,7 @@
       <button id="new" class="row primary" title="New chat (Ctrl+N)"><i data-icon="plus"></i>New chat<kbd>Ctrl N</kbd></button>
       <button id="search" class="row"><i data-icon="search"></i>Search chats<kbd>Ctrl K</kbd></button>
       <button id="memory" class="row"><i data-icon="brain"></i>Memory</button>
+      <button id="files" class="row"><i data-icon="layers"></i>Files</button>
       <button id="instructions" class="row"><i data-icon="file-text"></i>Instructions</button>
     </nav>
     <div class="recent-label">Recent chats</div>
@@ -43,13 +44,15 @@
           <div class="actions">
             <button id="tools" title="See the tools available to the agent"><i data-icon="blocks"></i>Tools</button>
             <div class="spacer"></div>
-            <button id="model" title="Model and workspace settings"><i data-icon="layers"></i><span id="model-name">DeepSeek Flash</span><i data-icon="chevron-down"></i></button>
+            <button id="model" disabled title="Choose model for this chat" popovertarget="model-menu" aria-haspopup="menu">
+              <i data-icon="layers"></i><span id="model-name">Connecting…</span><i data-icon="chevron-down"></i>
+            </button>
             <button id="send" disabled aria-label="Send message" title="Send message"><i data-icon="arrow-up"></i></button>
           </div>
         </div>
         <div id="ideas">
           <button data-prompt="Show me a short Python example of a tool-calling agent loop and explain each step."><i data-icon="code-xml"></i>Write code</button>
-          <button data-prompt="Search the web for a beginner’s guide to AI agents. Summarize it and link the sources."><i data-icon="globe"></i>Search the web</button>
+          <button id="web-idea" data-prompt="Search the web for a beginner’s guide to AI agents. Summarize it and link the sources."><i data-icon="globe"></i>Search the web</button>
           <button data-prompt="Make a one-week study plan for learning how to design an AI agent in Python."><i data-icon="list-checks"></i>Make a plan</button>
           <button data-prompt="Explain the difference between chat history and persistent memory using a simple example."><i data-icon="lightbulb"></i>Explain a concept</button>
         </div>
@@ -57,6 +60,11 @@
       <footer><span id="hint">Enter to send <b>·</b> Shift + Enter for a new line</span><button id="retry" hidden>Reconnect to agent</button></footer>
     </section>
   </main>
+  <aside id="artifacts" aria-label="Generated files" hidden></aside>
+  <div id="model-menu" popover>
+    <div id="model-options" role="menu" aria-label="Model for this chat"></div>
+    <p>The selected model receives chat history and saved notes. All models can search via Bing or DeepSeek.</p>
+  </div>
   <dialog id="panel" aria-labelledby="panel-title">
     <div class="dialog-header"><h2 id="panel-title"></h2><button class="icon" id="close" aria-label="Close"><i data-icon="x"></i></button></div>
     <div id="body"></div>

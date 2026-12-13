@@ -1,5 +1,7 @@
-import { BrowserWindow, ipcMain, shell } from 'electron'
-import { join, resolve } from 'node:path'
+import { BrowserWindow, ipcMain, shell, dialog } from 'electron'
+import { basename, dirname, extname, join, resolve } from 'node:path'
+import { copyFile, realpath, stat } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { pathToFileURL } from 'node:url'
 import { AgentClient } from './acp'
 import { workspace } from './launch'
@@ -60,9 +62,51 @@ export function createWindow(cwd = workspace, show = true) {
   ipcMain.on('stop', event => {
     if (trusted(event)) void client?.stop().catch(console.error)
   })
+  ipcMain.handle('file-source', async (event, chat: string, id: string, source: string) => {
+    if (!trusted(event) || !client || typeof source !== 'string') throw Error('Invalid source')
+    return (await client.artifact(chat, id, undefined, source)).source
+  })
+  ipcMain.handle('artifact', async (event, chat: string, id: string, action: string, page?: number) => {
+    if (!trusted(event) || !client || !['open', 'save', 'show', 'preview'].includes(action)) throw Error('Invalid action')
+    if (action === 'preview') {
+      if (!Number.isInteger(page)) throw Error('Invalid page')
+      const { png } = await client.artifact(chat, id, page)
+      if (!png?.startsWith('iVBORw0KGgo')) throw Error('Invalid preview')
+      return 'data:image/png;base64,' + png
+    }
+    const { path, sessionId } = await client.artifact(chat, id)
+    const root = await realpath(process.env.MINIMAL_AGENT_ARTIFACTS || join(homedir(), 'MinimalAgentWorkspace'))
+    const file = await realpath(path || '')
+    const suffix = extname(file).toLowerCase()
+    if (dirname(file) !== join(root, sessionId, 'exports', id) || !['.html', '.zip', '.pptx'].includes(suffix)
+        || !(await stat(file)).isFile()) throw Error('Invalid export')
+    if (action === 'show') shell.showItemInFolder(file)
+    if (action === 'open') {
+      const choice = await dialog.showMessageBox(win, {
+        type: 'question', message: 'Open ' + basename(file) + ' outside Minimal Agent?',
+        detail: 'Generated files may contain active content or external links. Open only if you trust the file.',
+        buttons: ['Cancel', 'Open'], defaultId: 0, cancelId: 0,
+      })
+      if (choice.response === 1) {
+        const error = await shell.openPath(file)
+        if (error) throw Error(error)
+      }
+    }
+    if (action === 'save') {
+      const result = await dialog.showSaveDialog(win, {
+        defaultPath: basename(file), filters: [{ name: 'Generated file', extensions: [suffix.slice(1)] }],
+      })
+      if (!result.canceled && result.filePath) {
+        if (extname(result.filePath).toLowerCase() !== suffix) throw Error('Keep the original file type')
+        await copyFile(file, result.filePath)
+        return 'Saved'
+      }
+    }
+    return ''
+  })
   ipcMain.handle('read-note', (event, note: Note) => {
-    if (!trusted(event) || (note !== 'AGENTS.md' && note !== 'MEMORY.md')) return ''
-    return client?.read(note) ?? ''
+    if (!trusted(event) || (note !== 'AGENTS.md' && note !== 'MEMORY.md')) return { text: '' }
+    return client?.read(note) ?? { text: '' }
   })
   ipcMain.on('open-link', (event, url: string) => {
     if (!trusted(event) || !URL.canParse(url)) return

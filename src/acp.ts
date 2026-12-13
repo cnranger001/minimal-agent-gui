@@ -2,22 +2,29 @@ import * as acp from '@agentclientprotocol/sdk'
 import { basename } from 'node:path'
 import { Readable, Writable } from 'node:stream'
 import { launchAgent } from './launch'
-import type { AgentEvent, Note, Prompt } from './protocol'
+import type { AgentEvent, Artifact, MemoryEvent, Note, NoteResult, Prompt, ReplyMetrics } from './protocol'
 
 type Publish = (event: AgentEvent) => void
 type Decision = (allow?: boolean) => void
+
+function modelSelector(session: acp.NewSessionResponse) {
+  return session.configOptions?.find(option =>
+    option.type === 'select' && (option.category === 'model' || option.id === 'model')
+  )
+}
 
 /** One connection per window. The agent assigns and owns every ACP session. */
 export class AgentClient {
   private child = launchAgent()
   private connection: acp.ClientConnection
-  private sessions = new Map<string, string>()
-  private first?: string
+  private sessions = new Map<string, acp.NewSessionResponse>()
+  private first?: acp.NewSessionResponse
   private active?: string
   private cancelled = false
   private decision?: Decision
   private canDelete = false
   private canRead = false
+  private memoryTrace = false
   private closed = false
   busy = false
 
@@ -28,7 +35,12 @@ export class AgentClient {
     )
     this.connection = acp.client()
       .onNotification('session/update', ({ params }) => {
-        if (params.sessionId === this.active) this.update(params.update)
+        // Background reviews may outlive the active prompt or finish in another chat.
+        const event = params.update._meta?.['minimal-agent/memory'] as MemoryEvent | undefined
+        if (event && this.memoryTrace) {
+          const chat = [...this.sessions].find(([, session]) => session.sessionId === params.sessionId)?.[0]
+          if (chat) this.publish({ type: 'memory', chat, event })
+        } else if (params.sessionId === this.active) this.update(params.update)
       })
       .onRequest('session/request_permission', ({ params }) => this.permission(params))
       .connect(stream)
@@ -46,13 +58,23 @@ export class AgentClient {
     if (info.protocolVersion !== acp.PROTOCOL_VERSION) throw Error('Incompatible ACP version')
     this.canDelete = !!info.agentCapabilities?.sessionCapabilities?.delete
     this.canRead = info.agentCapabilities?._meta?.['minimal-agent/readNote'] === true
+    this.memoryTrace = info.agentCapabilities?._meta?.['minimal-agent/memoryTrace'] === true
     const first = await this.createSession()
-    this.first = first.sessionId
-    const model = first._meta?.['minimal-agent/model']
+    this.first = first
+    const vision = first.configOptions?.find(o => o.id === 'vision_model')
+    const review = first.configOptions?.find(o => o.id === 'memory_model')
+    const reviewers = review?.type === 'select'
+      ? review.options.flatMap(o => 'group' in o ? o.options : [o]) : []
+    const selector = modelSelector(first)
+    const model = selector?.currentValue ?? first._meta?.['minimal-agent/model']
     const tools = first._meta?.['minimal-agent/tools']
+    const options = selector?.type === 'select'
+      ? selector.options.flatMap(item => 'group' in item ? item.options : [item]) : []
     this.publish({
-      type: 'ready', project: basename(this.cwd), notes: this.canRead,
+      type: 'ready', project: basename(this.cwd), notes: this.canRead, reviewers,
+      vision: vision?.type === 'select' ? vision.options.flatMap(o => 'group' in o ? o.options : [o]) : [],
       model: typeof model === 'string' ? model : info.agentInfo?.title || 'ACP agent',
+      models: options.map(({ value, name, description }) => ({ value, name, description })),
       tools: Array.isArray(tools) ? tools.filter(t => typeof t === 'string') : [],
     })
   }
@@ -61,23 +83,50 @@ export class AgentClient {
     return this.connection.agent.request('session/new', { cwd: this.cwd, mcpServers: [] })
   }
 
-  async ask({ id, text }: Prompt) {
+  async ask({ id, text, model, exchange, reviewer, vision }: Prompt) {
     if (this.busy) return
     this.busy = true
     this.cancelled = false
     try {
-      let sessionId = this.sessions.get(id)
-      if (!sessionId) {
-        sessionId = this.first ?? (await this.createSession()).sessionId
+      let session = this.sessions.get(id)
+      if (!session) {
+        session = this.first ?? await this.createSession()
         this.first = undefined
-        this.sessions.set(id, sessionId)
+        this.sessions.set(id, session)
+      }
+      const { sessionId } = session
+      // Resolve the choice before sending any text, including the first turn of a new chat.
+      const selector = modelSelector(session)
+      if (model && model !== selector?.currentValue) {
+        if (selector?.type !== 'select') throw Error('This agent cannot switch models.')
+        const result = await this.connection.agent.request('session/set_config_option', {
+          sessionId, configId: selector.id, value: model,
+        })
+        session.configOptions = result.configOptions
+        if (modelSelector(session)?.currentValue !== model) throw Error('Agent did not select the requested model.')
+      }
+      const visual = session.configOptions?.find(option => option.id === 'vision_model')
+      if (vision && visual?.type === 'select' && vision !== visual.currentValue) {
+        const response = await this.connection.agent.request('session/set_config_option', {
+          sessionId, configId: 'vision_model', value: vision,
+        })
+        session.configOptions = response.configOptions
+      }
+      const memory = session.configOptions?.find(option => option.id === 'memory_model')
+      if (reviewer && memory?.type === 'select' && reviewer !== memory.currentValue) {
+        const result = await this.connection.agent.request('session/set_config_option', {
+          sessionId, configId: 'memory_model', value: reviewer,
+        })
+        session.configOptions = result.configOptions
       }
       if (this.cancelled) return this.publish({ type: 'stopped' })
       this.active = sessionId
       const result = await this.connection.agent.request('session/prompt', {
-        sessionId, prompt: [{ type: 'text', text }],
+        sessionId, prompt: [{ type: 'text', text, ...(this.memoryTrace && exchange
+          ? { _meta: { 'minimal-agent/exchange': exchange } } : {}) }],
       })
-      this.publish({ type: result.stopReason === 'cancelled' ? 'stopped' : 'done' })
+      const metrics = result._meta?.['minimal-agent/metrics'] as ReplyMetrics | undefined
+      this.publish(result.stopReason === 'cancelled' ? { type: 'stopped' } : { type: 'done', metrics })
     } catch (error) {
       if (!this.closed) this.publish({ type: 'error', text: (error as Error).message })
     } finally {
@@ -95,11 +144,18 @@ export class AgentClient {
         this.publish({ type: 'tool', id: update.toolCallId, name: update.name || update.title })
         break
       case 'tool_call_update': {
+        if (update.rawInput && typeof update.rawInput === 'object') {
+          this.publish({ type: 'input', id: update.toolCallId, args: update.rawInput as Record<string, unknown>,
+            agent: String(update._meta?.['minimal-agent/agent'] ?? 'parent'),
+            usage: update._meta?.['minimal-agent/usage'] as Extract<AgentEvent, { type: 'input' }>['usage'] })
+        }
         if (update.status !== 'completed' && update.status !== 'failed') break
         const text = update.content?.map(block =>
           block.type === 'content' && block.content.type === 'text' ? block.content.text : ''
         ).join('\n')
-        this.publish({ type: 'result', id: update.toolCallId, text: text || '' })
+        this.publish({ type: 'result', id: update.toolCallId, text: text || '', failed: update.status === 'failed',
+          ms: update._meta?.['minimal-agent/ms'] as number | undefined,
+          artifact: update._meta?.['minimal-agent/artifact'] as Artifact | undefined })
       }
     }
   }
@@ -139,20 +195,29 @@ export class AgentClient {
   }
 
   async forget(id: string) {
-    const sessionId = this.sessions.get(id)
+    const sessionId = this.sessions.get(id)?.sessionId
     this.sessions.delete(id)
     if (this.canDelete && sessionId) await this.connection.agent.request('session/delete', { sessionId })
   }
 
-  async read(note: Note) {
-    if (!this.canRead) return ''
-    // Every chat in this window shares the same workspace.
-    let sessionId = this.first || this.sessions.values().next().value
-    if (!sessionId) this.first = sessionId = (await this.createSession()).sessionId
-    const result = await this.connection.agent.request<{ text: string }>(
-      '_minimal-agent/read_note', { sessionId, note },
+  async artifact(chat: string, id: string, page?: number, source?: string) {
+    const sessionId = this.sessions.get(chat)?.sessionId
+    if (!sessionId || !/^[a-f0-9]{32}$/.test(sessionId) || !/^[a-f0-9]{32}$/.test(id)) throw Error('Unknown file')
+    const result = await this.connection.agent.request<{ path?: string; png?: string; source?: string }>(
+      '_minimal-agent/artifact', { sessionId, id, page, source },
     )
-    return result.text
+    return { ...result, sessionId }
+  }
+
+  async read(note: Note) {
+    if (!this.canRead) return { text: '' }
+    // Every chat in this window shares the same workspace.
+    let session = this.first ?? this.sessions.values().next().value
+    if (!session) this.first = session = await this.createSession()
+    const { sessionId } = session
+    return this.connection.agent.request<NoteResult>(
+      '_minimal-agent/read_note', { sessionId, note, ...(note === 'MEMORY.md' ? { includeVersions: true } : {}) },
+    )
   }
 
   offline() {
@@ -165,6 +230,10 @@ export class AgentClient {
     this.closed = true
     this.decide()
     this.connection.close()
-    this.child.kill()
+    // EOF lets the Python worker finish pending memory writes on an ordinary exit.
+    this.child.stdin.end()
+    const timeout = setTimeout(() => this.child.kill(), 65000)
+    timeout.unref()
+    this.child.once('exit', () => clearTimeout(timeout))
   }
 }

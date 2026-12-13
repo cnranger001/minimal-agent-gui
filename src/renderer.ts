@@ -1,11 +1,13 @@
+import { Files, ToolTrace } from './files'
 import { marked } from 'marked'
+import { MemoryTrace } from './memoryTrace'
 import DOMPurify from 'dompurify'
 import {
   ArrowUp, Blocks, Brain, Check, ChevronDown, CodeXml, Copy, FileText, Folder,
   Globe, Keyboard, Layers, Lightbulb, ListChecks, MessageSquare, PanelLeft,
   Plus, Search, Settings, Square, Trash2, X, createElement, type IconNode,
 } from 'lucide'
-import type { AgentEvent, Note } from './protocol'
+import type { AgentEvent, MemoryVersion, Note, NoteResult, ReplyMetrics } from './protocol'
 
 const icons: Record<string, IconNode> = {
   plus: Plus, search: Search, brain: Brain, 'file-text': FileText, folder: Folder,
@@ -38,16 +40,25 @@ const send = button('send')
 const log = get('transcript')
 const panel = get<HTMLDialogElement>('panel')
 const body = get('body')
+const searches: Record<string, string> = {
+  web_search_bing: 'Bing RSS via curl',
+  web_search_deepseek: 'DeepSeek via TokenHub',
+  web_search: 'Web search',
+}
 const tools: Record<string, string> = {
+  ...searches,
+  run_code: 'Read a creation guide or run Python in Docker', render_file: 'Render slide or webpage previews',
+  review_visuals: 'Check layout and optionally send previews for visual review', export_file: 'Save a reviewed file locally',
   get_time: 'Read local time', calc: 'Calculate an expression', todo_write: 'Update the plan',
   instructions_write: 'Propose a change to AGENTS.md', memory_read: 'Read saved notes',
-  memory_write: 'Save a note', subagent: 'Start a child agent', subagent_wait: 'Wait for a child agent',
-  web_search: 'Search the web on the server',
+  memory_write: 'Propose a fact for review', subagent: 'Start a child agent', subagent_wait: 'Wait for a child agent',
 }
 
-type Chat = { id: string; title: string; content: HTMLElement; draft: string }
+type Chat = { id: string; title: string; content: HTMLElement; draft: string; model?: string
+  files: Files; reviewer: string; traces: Map<string, MemoryTrace> }
 function emptyChat(): Chat {
-  return { id: crypto.randomUUID(), title: 'New chat', content: el('div'), draft: '' }
+  const id = crypto.randomUUID()
+  return { id, files: new Files(id), title: 'New chat', content: el('div'), draft: '', reviewer: 'same', traces: new Map() }
 }
 const chats: Chat[] = []
 let current = emptyChat()
@@ -80,19 +91,175 @@ function confirm(title: string, description: string, content: string, accept: st
 }
 button('close').onclick = () => panel.close()
 panel.addEventListener('click', event => { if (event.target === panel) panel.close() })
+function memorySettings() {
+  const chat = current
+  const group = el('div', '', 'review-settings')
+  const label = el('label', 'Memory extractor for this chat')
+  label.htmlFor = 'memory-model'
+  const select = el('select')
+  select.id = label.htmlFor
+  const description = el('p')
+  for (const option of ready?.reviewers ?? []) {
+    const title = option.name + (option.description ? ' · ' + option.description : '')
+    select.append(new Option(title, option.value))
+  }
+  select.value = chat.reviewer
+  const update = () => {
+    chat.reviewer = select.value
+    description.textContent = select.value === 'manual'
+      ? 'Only review memory_write proposals. No extra model request.'
+      : 'After each reply, the extractor receives this message and topic names. Cloud requests may cost extra.'
+    if (select.value !== 'manual' && select.value !== 'same' && !select.selectedOptions[0]?.text.includes('Local')) {
+      description.textContent = 'This sends each new message and topic names to the selected cloud model, even in a local chat. Charges may apply.'
+    }
+  }
+  select.onchange = update
+  update()
+  group.append(label, select, description)
+  return group
+}
+function memoryCard(item: MemoryVersion) {
+  const card = el('article', '', 'memory-entry')
+  const header = el('div', '', 'memory-entry-title')
+  const badge = el('span', item.state, 'memory-badge')
+  badge.dataset.state = item.state
+  header.append(el('strong', item.key), el('small', 'v' + item.version), badge)
+  const dates = el('div', '', 'memory-dates')
+  for (const [label, value] of [['Valid from', item.valid_from], ['Valid until', item.valid_until]] as const) {
+    const when = el('time', value ? new Date(value).toLocaleString(undefined, {
+      year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+    }) : 'Open-ended')
+    if (value) when.title = when.dateTime = value
+    const column = el('div')
+    column.append(el('small', label), when)
+    dates.append(column)
+  }
+  card.append(header, el('div', item.value, 'memory-value'), dates)
+  if (item.reason && item.state === 'Active' && item.valid_until) {
+    const reason = item.reason === 'Superseded' ? 'A new version takes effect at the end of this period.' : 'This memory has a scheduled end date.'
+    card.append(el('small', reason, 'memory-end-hint'))
+  }
+  if (item.source) {
+    const detail = el('details')
+    detail.append(el('summary', 'Source'), el('blockquote', item.source))
+    card.append(detail)
+  }
+  return card
+}
+
+function memoryTabs(versions: MemoryVersion[]) {
+  const section = el('section', '', 'memory-browser')
+  const tabs = el('div', '', 'memory-tabs')
+  tabs.setAttribute('role', 'tablist')
+  tabs.ariaLabel = 'Saved memory versions'
+  const list = el('div', '', 'memory-list')
+  list.id = 'memory-list'
+  list.setAttribute('role', 'tabpanel')
+  const active = versions.filter(v => v.state === 'Active')
+    .sort((a, b) => Date.parse(b.valid_from) - Date.parse(a.valid_from))
+  const past = versions.filter(v => v.state !== 'Active')
+    .sort((a, b) => Date.parse(b.valid_until ?? b.valid_from) - Date.parse(a.valid_until ?? a.valid_from))
+  const buttons = ['Active memories', 'Memory history'].map((label, i) => {
+    const tab = action(label, () => select(i))
+    tab.append(el('span', String(i ? past.length : active.length)))
+    tab.id = i ? 'memory-history' : 'memory-active'
+    tab.setAttribute('role', 'tab')
+    tab.setAttribute('aria-controls', list.id)
+    tab.onkeydown = e => {
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        select(1 - i)
+        buttons[1 - i].focus()
+      }
+    }
+    tabs.append(tab)
+    return tab
+  })
+  function select(index: number) {
+    buttons.forEach((tab, i) => {
+      tab.setAttribute('aria-selected', String(index === i))
+      tab.tabIndex = index === i ? 0 : -1
+    })
+    list.setAttribute('aria-labelledby', buttons[index].id)
+    const items = index ? past : active
+    list.replaceChildren(...items.map(memoryCard))
+    if (!items.length) list.append(el('p', index ? 'No previous or scheduled versions.' : 'No active memories yet.', 'memory-empty'))
+  }
+  select(0)
+  section.append(tabs, list)
+  return section
+}
+
+async function refreshMemory() {
+  const previous = body.querySelector('.memory-browser')
+  const result = await api.read('MEMORY.md').catch(() => undefined)
+  if (!previous?.isConnected || !result?.versions || !panel.open) return
+  const history = previous.querySelector('#memory-history')?.ariaSelected === 'true'
+  previous.replaceWith(memoryTabs(result.versions))
+  if (history) button('memory-history').click()
+}
+
 async function showNote(note: Note) {
-  const text = await api.read(note).catch(() => 'Could not load this file from the agent.')
+  const { text, versions }: NoteResult = await api.read(note).catch(() => ({ text: 'Could not load this file from the agent.' }))
   if (reviewing) return
-  const memory = note === 'MEMORY.md'
-  const description = memory ? 'These notes carry over between chats. Ask the agent to remember something to add a note.'
-    : 'These rules apply to the project. Ask for a change in chat to review it before saving.'
-  openPanel(note, el('p', description), el('pre', text.trim() || (memory ? 'No saved notes yet.' : 'No project instructions yet.')))
+  if (note === 'AGENTS.md') {
+    openPanel(note, el('p', 'These rules apply to the project. Ask for a change in chat to review it before saving.'),
+      el('pre', text.trim() || 'No project instructions yet.'))
+    return
+  }
+  const settings = ready?.reviewers.length ? [memorySettings()] : []
+  const description = 'Saved across chats in this workspace. Dates use local time. Expand Source to see the original words.'
+  openPanel('Memory', el('p', description), ...settings,
+    versions ? memoryTabs(versions) : el('pre', text.trim() || 'No saved notes yet.'))
 }
 button('instructions').onclick = () => showNote('AGENTS.md')
 button('memory').onclick = () => showNote('MEMORY.md')
+const modelMenu = get('model-menu')
+const options = get('model-options')
+function selectedModel() {
+  return ready?.models.find(item => item.value === (current.model ?? ready?.model))
+}
+function searchServices() {
+  return (ready?.tools ?? []).filter(name => Object.hasOwn(searches, name)).map(name => searches[name]).join(' or ')
+}
+function renderModel() {
+  const choice = selectedModel()
+  get('model-name').textContent = choice?.name ?? ready?.model ?? 'Connecting…'
+  button('model').disabled = !!pending || !ready?.models.length
+  options.replaceChildren()
+  for (const item of ready?.models ?? []) {
+    const row = action('', () => {
+      const reviewer = ready?.reviewers.find(o => o.value === current.reviewer)
+      if (item.description?.includes('Local') && reviewer?.description?.includes('Cloud')) {
+        current.reviewer = 'same'
+      }
+      current.model = item.value
+      modelMenu.hidePopover()
+      renderModel()
+      input.focus()
+    })
+    row.setAttribute('role', 'menuitemradio')
+    row.setAttribute('aria-checked', String(item === choice))
+    const label = el('span', item.name)
+    if (item.description) label.append(el('small', item.description))
+    row.append(label)
+    if (item === choice) row.append(icon(Check))
+    options.append(row)
+  }
+}
+modelMenu.ontoggle = () => {
+  if (modelMenu.matches(':popover-open')) options.querySelector<HTMLButtonElement>('[aria-checked="true"]')?.focus()
+}
+options.onkeydown = event => {
+  if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+  event.preventDefault()
+  const rows = Array.from(options.querySelectorAll('button'))
+  const index = rows.indexOf(document.activeElement as HTMLButtonElement)
+  rows[(index + (event.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length].focus()
+}
 button('tools').onclick = () => openPanel('Agent tools', el('p', 'The model chooses when to use each tool. Select a tool in the conversation to inspect its result.'),
-  ...(ready?.tools || []).map(name => field(name, tools[name] ?? 'Registered tool')))
-button('settings').onclick = button('model').onclick = () => {
+  ...(ready?.tools ?? []).map(name => field(name, tools[name] ?? 'Registered tool')))
+button('files').onclick = () => current.files.open()
+button('settings').onclick = () => {
   const mode = action('', () => {
     const value = localStorage.getItem('send') === 'ctrl' ? 'enter' : 'ctrl'
     localStorage.setItem('send', value)
@@ -103,8 +270,9 @@ button('settings').onclick = button('model').onclick = () => {
   const shortcut = field('Send messages with', '')
   shortcut.lastElementChild!.replaceWith(mode)
   openPanel('Workspace settings', el('p', 'This window connects to the agent via ACP v1 over standard input and output.'),
-    field('Project', ready?.project || 'minimal-agent'), field('Model', ready?.model || 'Waiting for agent'),
-    field('Web search', ready?.tools.includes('web_search') ? 'Built in to the agent' : 'Unavailable'), field('Chat history', 'Until you close this window'), shortcut)
+    field('Project', ready?.project || 'minimal-agent'), field('Model', selectedModel()?.name ?? ready?.model ?? 'Waiting for agent'),
+    field('Web search', searchServices() || 'Unavailable'), field('Chat history', 'Until you close this window'), shortcut,
+    ...(ready?.vision?.length ? [current.files.settings(ready.vision)] : []))
 }
 function ctrlEnter() { return localStorage.getItem('send') === 'ctrl' }
 button('shortcuts').onclick = () => openPanel('Keyboard shortcuts',
@@ -115,7 +283,9 @@ button('toggle').onclick = () => document.body.classList.toggle('collapsed')
 
 function show(chat: Chat) {
   current.draft = input.value
+  current.files.close()
   current = chat
+  modelMenu.hidePopover()
   get('title').textContent = chat.title
   get('chat').classList.toggle('empty', !chat.content.childElementCount)
   log.replaceChildren(chat.content)
@@ -127,7 +297,8 @@ function show(chat: Chat) {
 function list(target: HTMLElement, filter = '') {
   target.replaceChildren()
   for (const chat of chats) {
-    if (!chat.content.textContent?.toLowerCase().includes(filter.toLowerCase())) continue
+    if (filter && !Array.from(chat.content.querySelectorAll('.question, .markdown'))
+      .some(node => node.textContent?.toLowerCase().includes(filter.toLowerCase()))) continue
     const row = el('div', '', 'chat-link' + (chat === current ? ' active' : ''))
     const select = action('', () => { panel.close(); show(chat) }, 'row')
     select.append(icon(MessageSquare), el('span', chat.title, 'ellipsis'))
@@ -180,6 +351,56 @@ log.addEventListener('click', event => {
   const link = (event.target as Element).closest('a')
   if (link) { event.preventDefault(); api.openLink(link.href) }
 })
+const numberFormat = new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 })
+function count(value: number | null, suffix = '') {
+  return Number.isFinite(value) ? numberFormat.format(value!) + suffix : '—'
+}
+function duration(ms: number | null) {
+  if (ms == null || !Number.isFinite(ms)) return '—'
+  if (ms >= 1000) return (ms / 1000).toFixed(2) + ' s'
+  return ms > 0 && ms < 0.1 ? '<0.1 ms' : count(ms, ' ms')
+}
+function metric(label: string, value: string, help: string, estimate = false) {
+  const item = el('span', '', 'metric')
+  const missing = value === '—'
+  item.title = missing ? 'Unavailable for this reply. ' + help : help
+  const shown = estimate && !missing ? '≈' + value : value
+  item.append(el('span', label), el('strong', shown))
+  return item
+}
+function showMetrics(prefill: HTMLElement, row: HTMLElement, m: ReplyMetrics, elapsed: number) {
+  const prefillHelp = m.estimatedPrefill
+    ? 'Estimate using time to the first streamed output, including network and queue time.'
+    : 'Prompt processing reported by the model server.'
+  const decodeHelp = m.estimatedDecode
+    ? 'Estimate using the time between the first and last streamed output chunks.'
+    : 'Generation reported by the model server.'
+  prefill.append(
+    metric('Prefill', duration(m.prefillMs), prefillHelp, m.estimatedPrefill),
+    metric('Speed', count(m.prefillRate, ' tok/s'), prefillHelp, m.estimatedPrefill),
+    metric('Tokens', count(m.prefillTokens), 'New input processed across all loops, excluding cache reads.'),
+  )
+  const stats = el('div', '', 'reply-stats')
+  const generation = el('div', '', 'metrics generation')
+  generation.append(
+    metric('Decode', duration(m.decodeMs), decodeHelp, m.estimatedDecode),
+    metric('Speed', count(m.decodeRate, ' tok/s'), decodeHelp, m.estimatedDecode),
+    metric('Tokens', count(m.decodeTokens), 'All tokens generated by the model across the main loops.'),
+    metric('Response', duration(elapsed), 'Time from Send until completion, including tools and approvals.'),
+    metric('Loops', count(m.loops), 'Main agent model calls, including follow-ups after tool calls.'),
+  )
+  const usage = el('div', '', 'metrics usage')
+  usage.append(
+    metric('Input', count(m.inputTokens), 'Input tokens including cached context, history and tools.'),
+    metric('Output', count(m.outputTokens), 'Output tokens including reasoning and tool calls.'),
+    metric('Cached', count(m.cachedTokens), 'Input tokens read from the prompt cache.'),
+    metric('Reasoning', count(m.reasoningTokens), m.estimatedReasoning
+      ? 'Estimate from the local tokenizer applied to streamed reasoning.' : 'Reasoning tokens within output.', m.estimatedReasoning),
+    metric('Total', count(m.totalTokens), 'Input plus output across the main loops. Excludes separate tool, memory and child requests.'),
+  )
+  stats.append(generation, usage)
+  row.append(stats)
+}
 function exchange(question: string) {
   const row = el('article', '', 'exchange')
   const by = el('div', '', 'byline')
@@ -187,15 +408,22 @@ function exchange(question: string) {
   avatar.src = 'icon.png'
   avatar.alt = ''
   by.append(avatar, 'Minimal Agent')
+  const choice = selectedModel()
+  if (choice) by.append(el('small', choice.name))
   const trace = el('div', '', 'trace')
   const answer = el('div', '', 'markdown')
   const status = el('div', 'Thinking…', 'wait')
-  row.append(el('div', question, 'question'), by, trace, answer, status)
+  const prefill = el('div', '', 'metrics prefill')
+  const exchange = crypto.randomUUID()
+  const memory = new MemoryTrace()
+  current.traces.set(exchange, memory)
+  row.append(el('div', question, 'question'), prefill, by, memory.root, trace, answer, status)
   current.content.append(row)
-  return { row, trace, answer, status, tools: new Map<string, HTMLElement>() }
+  return { row, trace, answer, status, prefill, memory, exchange, started: performance.now(), tools: new Map<string, ToolTrace>() }
 }
 function controls() {
   const busy = !!pending
+  renderModel()
   for (const id of ['new', 'search']) button(id).disabled = busy
   for (const id of ['tools', 'memory', 'instructions']) button(id).disabled = !ready
   send.disabled = !busy && (!ready || !input.value.trim())
@@ -219,17 +447,23 @@ function ask() {
   input.focus()
   log.scrollTop = log.scrollHeight
   controls()
-  api.ask({ id: current.id, text })
+  api.ask({ id: current.id, text, model: current.model ?? selectedModel()?.value,
+    reviewer: current.reviewer, vision: current.files.vision, exchange: pending.exchange })
 }
-function finish(answer: string, issue = '') {
+function finish(answer: string, issue = '', metrics?: ReplyMetrics) {
   if (!pending) return
-  const { row, status, trace } = pending
+  const { row, status, prefill, started } = pending
+  const elapsed = performance.now() - started
   if (reviewing) panel.close()
-  trace.querySelectorAll('.activity').forEach(item => item.remove())
+  pending.tools.forEach(tool => tool.stop())
   status.remove()
-  if (issue) row.append(el('div', issue, 'issue'))
-  else {
-    markdown(pending.answer, answer)
+  if (issue) {
+    pending.memory.interrupt()
+    row.append(el('div', issue, 'issue'))
+  }
+  else markdown(pending.answer, answer)
+  if (metrics) showMetrics(prefill, row, metrics, elapsed)
+  if (!issue) {
     const copy = action('', async () => {
       await navigator.clipboard.writeText(answer)
       copy.replaceChildren(icon(Check))
@@ -244,12 +478,22 @@ function finish(answer: string, issue = '') {
 }
 function receive(event: AgentEvent) {
   const follow = log.scrollHeight - log.scrollTop - log.clientHeight < 70
-  if (event.type === 'ready') {
+  if (event.type === 'memory') {
+    const chat = chats.find(c => c.id === event.chat)
+    chat?.traces.get(event.event.exchange)?.update(event.event)
+    const ended = ['done', 'failed'].includes(event.event.status)
+    if (ended && ['MemoryManager.review', 'MemoryManager.consolidate'].includes(event.event.method)
+        && panel.open && body.querySelector('.memory-browser')) {
+      void refreshMemory()
+    }
+    if (chat !== current) return
+  } else if (event.type === 'ready') {
     ready = event
     get('project').textContent = event.project
     button('memory').hidden = button('instructions').hidden = !event.notes
     button('tools').hidden = !event.tools.length
-    get('model-name').textContent = event.model === 'deepseek/deepseek-flash' ? 'DeepSeek Flash' : event.model
+    button('web-idea').hidden = !searchServices()
+    button('web-idea').title = searchServices()
     get('status').textContent = 'Agent ready'
     get('status').className = 'online'
     button('retry').hidden = true
@@ -257,6 +501,8 @@ function receive(event: AgentEvent) {
   } else if (event.type === 'stopped') {
     finish('', 'Reply stopped.')
   } else if (event.type === 'offline') {
+    modelMenu.hidePopover()
+    for (const chat of chats) for (const trace of chat.traces.values()) trace.interrupt()
     ready = undefined
     get('status').textContent = 'Agent offline'
     get('status').className = 'offline'
@@ -273,19 +519,22 @@ function receive(event: AgentEvent) {
         turn.answer.append(document.createTextNode(event.text))
         break
       case 'tool': {
-        const web = event.name === 'web_search'
-        const item = el('div', web ? 'Web search' : `Running ${event.name}…`, web ? 'web' : 'activity')
-        item.dataset.name = event.name
-        turn.tools.set(event.id, item)
-        turn.trace.append(item)
+        const web = Object.hasOwn(searches, event.name)
+        const title = web ? 'Web search · ' + searches[event.name] : event.name
+        const tool = new ToolTrace(event.name, title, web)
+        turn.tools.set(event.id, tool)
+        turn.trace.append(tool.root)
+        break
+      }
+      case 'input': {
+        turn.tools.get(event.id)?.input(event)
         break
       }
       case 'result': {
         const item = turn.tools.get(event.id)
-        if (!item || item.dataset.name === 'web_search') break
-        const details = el('details')
-        details.append(el('summary', item.dataset.name), el('pre', event.text || '(empty result)'))
-        item.replaceWith(details)
+        if (!item) break
+        item.end(event)
+        current.files.record(item, event)
         break
       }
       case 'approval':
@@ -298,7 +547,7 @@ function receive(event: AgentEvent) {
       case 'done': {
         turn.answer.classList.remove('streaming')
         const text = turn.answer.textContent || ''
-        finish(text, text ? '' : 'The model returned an empty reply.')
+        finish(text, text ? '' : 'The model returned an empty reply.', event.metrics)
         break
       }
       case 'error': finish('', event.text); break
@@ -318,6 +567,7 @@ send.onclick = () => pending ? api.stop() : ask()
 button('retry').onclick = () => api.start()
 document.addEventListener('keydown', event => {
   if (panel.open || event.isComposing) return
+  if (event.key === 'Escape' && !get('artifacts').hidden) return current.files.close()
   if (event.key === 'Escape' && pending) api.stop()
   if (!(event.ctrlKey || event.metaKey)) return
   const key = event.key.toLowerCase()
